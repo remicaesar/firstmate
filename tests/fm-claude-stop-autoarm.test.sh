@@ -32,6 +32,8 @@ install_autoarm_scripts() {
   cp "$ROOT/bin/fm-wake-lib.sh" "$dir/bin/fm-wake-lib.sh"
   cp "$ROOT/bin/fm-path-lib.sh" "$dir/bin/fm-path-lib.sh"
   cp "$ROOT/bin/fm-session-lock-lib.sh" "$dir/bin/fm-session-lock-lib.sh"
+  cp "$ROOT/bin/fm-omp-process-lib.sh" "$dir/bin/fm-omp-process-lib.sh"
+  cp "$ROOT/bin/fm-agy-process-lib.sh" "$dir/bin/fm-agy-process-lib.sh"
   cp "$ROOT/bin/fm-cursor-lib.sh" "$dir/bin/fm-cursor-lib.sh"
   cp "$ROOT/bin/fm-hook-host-lib.sh" "$dir/bin/fm-hook-host-lib.sh"
   cp "$ROOT/bin/fm-lock.sh" "$dir/bin/fm-lock.sh"
@@ -1966,6 +1968,59 @@ test_superseded_owner_goes_silent_and_never_double_translates() {
   pass "auto-arm: a superseded owner goes silent - one supersession episode, one translation, no held mutex"
 }
 
+# Claude delivers a hook's exit-2 rewake to the session that launched it. When
+# Claude continues the conversation under a new session id (a backgrounded
+# session resumes with --fork-session), the conversation keeps running under
+# the same front-end process that holds the session lock, so an owner claimed
+# by the earlier session stays alive, open, and reachable by descent. The
+# continued session's firings must not defer to it, because its close could
+# only wake the abandoned session. A firing from the claim's own session still
+# defers, and the earlier owner goes silent.
+test_open_claim_from_an_earlier_session_is_superseded() {
+  local dir a_out b_out b_status c_out c_status a_status count
+  dir=$(make_primary_dir "$TMP_ROOT/earlier-session-claim")
+  : > "$dir/state/task1.meta"
+  write_arm_fixture "$dir" blocking-actionable
+  a_out="$dir/state/a.out"
+  # One fake harness holds the lock for the whole scenario, as the front-end
+  # does across the fork; each firing names its Claude session in the payload.
+  FM_HOME="$dir" "$FAKE_CLAUDE" -c '
+    printf "%s\n" "$$" > "$FM_HOME/state/.lock"
+    fire() { printf "%s\n" "{\"session_id\":\"$2\",\"stop_hook_active\":false}" | "$FM_HOME/bin/fm-claude-stop-autoarm.sh" > "$FM_HOME/state/$1.out" 2>&1; echo $? > "$FM_HOME/state/$1.rc"; }
+    fire a sess-before-fork &
+    a_pid=$!
+    i=0
+    while ! grep -q "outcome=arming" "$FM_HOME/state/.claude-autoarm-epoch" 2>/dev/null || [ ! -e "$FM_HOME/state/arm-ran" ]; do
+      [ "$i" -lt 50 ] || { echo "owner A never published its arming claim" > "$FM_HOME/state/scenario-fail"; exit 1; }
+      sleep 0.1; i=$((i + 1))
+    done
+    fire b sess-before-fork
+    cp "$FM_HOME/state/arm-ran" "$FM_HOME/state/arm-ran.after-b"
+    kill -0 "$a_pid" 2>/dev/null || { echo "owner A finished before the session change could be exercised" > "$FM_HOME/state/scenario-fail"; exit 1; }
+    fire c sess-after-fork
+    wait "$a_pid"
+  '
+  [ ! -e "$dir/state/scenario-fail" ] || fail "$(cat "$dir/state/scenario-fail")"
+  b_status=$(cat "$dir/state/b.rc"); b_out=$(cat "$dir/state/b.out")
+  c_status=$(cat "$dir/state/c.rc"); c_out=$(cat "$dir/state/c.out")
+  a_status=$(cat "$dir/state/a.rc")
+  expect_code 0 "$b_status" "a firing from the claim's own session must still defer to its open claim"
+  [ -z "$b_out" ] || fail "same-session deferring firing produced output: $b_out"
+  count=$(wc -l < "$dir/state/arm-ran.after-b" | tr -d ' ')
+  [ "$count" -eq 1 ] || fail "same-session deferring firing must not arm, saw $count arms"
+  expect_code 2 "$c_status" "a firing from the continued session must take over and translate its own close"
+  assert_contains "$c_out" "firstmate watcher wake" "the continued session's generation must carry the rewake banner"
+  expect_code 0 "$a_status" "the earlier session's owner must exit 0 instead of translating into the abandoned session"
+  [ ! -s "$a_out" ] || fail "the earlier session's owner emitted output after losing its generation: $(cat "$a_out")"
+  [ "$(epoch_field "$dir" epoch)" = 2 ] || fail "expected the continued session's generation on the ledger: $(epoch_field "$dir" epoch)"
+  [ "$(epoch_outcome "$dir")" = rewake ] || fail "the continued session's outcome was overwritten: $(epoch_outcome "$dir")"
+  [ "$(epoch_field "$dir" claude_session)" = sess-after-fork ] \
+    || fail "the rewake entry must name the continued session it wakes: $(sed -n '1p' "$dir/state/.claude-autoarm-epoch")"
+  count=$(wc -l < "$dir/state/arm-ran" | tr -d ' ')
+  [ "$count" -eq 2 ] || fail "expected exactly the earlier owner's and the continued session's arms, saw $count"
+  pass "auto-arm: a claim from an earlier Claude session no longer defers the continued session's firings"
+}
+
 test_need_vanished_mid_cycle_closes_quietly() {
   local dir out status
   dir=$(make_primary_dir "$TMP_ROOT/vanished")
@@ -2055,6 +2110,17 @@ printf 'acked:downtime:fixture-generation\n' > "$FM_HOME/state/.watcher-down"
 printf 'signal: fixture.status\n'
 printf 'supervision-host: branch-outcome: fixture\n'
 SH
+        ;;
+      outcome-ended-fleet|boundary-ended-fleet)
+        cat <<'SH'
+printf 'pending:downtime:fixture-generation\n' > "$FM_HOME/state/.watcher-down"
+rm -f "$FM_HOME/state/task.meta"
+SH
+        if [ "$kind" = outcome-ended-fleet ]; then
+          printf "printf 'supervision-host: branch-outcome: fixture\\\\n'\\n"
+        else
+          printf "printf 'supervision-host: cycle boundary - fixture\\\\n'\\n"
+        fi
         ;;
       handed-back-many)
         cat <<'SH'
@@ -2213,6 +2279,41 @@ test_host_stand_down_is_silent() {
   [ "$(wc -l < "$dir/state/host-ran" | tr -d ' ')" -eq 1 ] || fail "a host stand-down was retried"
   [ "$(epoch_outcome "$dir")" = clean ] || fail "a host stand-down must record outcome=clean, got: $(epoch_outcome "$dir")"
   pass "auto-arm: a host that stood down closes silently without a retry"
+}
+
+# The handled turn that recorded a captain outcome is often the one that cleaned
+# up the last task, so the host's branch-outcome hand-back still rewakes main
+# after the need vanished, through a paced StopFailure wait too. Any other host
+# close whose need vanished still closes quietly.
+test_host_branch_outcome_rewakes_after_the_need_vanished() {
+  local case_name dir out status payload kind
+  for case_name in stop stopfailure boundary; do
+    dir=$(make_primary_dir "$TMP_ROOT/host-ended-fleet-$case_name")
+    rm -f "$dir/config/supervision-host-off"
+    : > "$dir/state/task.meta"
+    payload='{"session_id":"sess-autoarm","stop_hook_active":false}'
+    kind='outcome-ended-fleet'
+    case "$case_name" in
+      stopfailure)
+        payload='{"session_id":"sess-autoarm","hook_event_name":"StopFailure","error":"connection_failed","transcript_path":"/tmp/sess.jsonl"}'
+        : > "$dir/state/.claude-autoarm-stopfailure-rewake"
+        ;;
+      boundary) kind='boundary-ended-fleet' ;;
+    esac
+    write_host_fixture "$dir" "$kind"
+    out=$(FM_CLAUDE_STOPFAILURE_REWAKE_COOLDOWN=2 run_autoarm "$dir" "$payload" 2>/dev/null); status=$?
+    assert_absent "$dir/state/task.meta" "$case_name: fixture: the host left the task in flight"
+    if [ "$case_name" = boundary ]; then
+      expect_code 0 "$status" "a host boundary after the need vanished must not rewake main"
+      [ -z "$out" ] || fail "a host boundary after the need vanished printed to main: $out"
+      [ "$(epoch_outcome "$dir")" = clean ] || fail "a host boundary after the need vanished must record outcome=clean, got: $(epoch_outcome "$dir")"
+      continue
+    fi
+    expect_code 2 "$status" "$case_name: a branch-outcome hand-back must rewake main after the need vanished"
+    assert_contains "$out" "supervision-host: branch-outcome: fixture" "$case_name: the rewake must carry the hand-back"
+    [ "$(epoch_outcome "$dir")" = rewake ] || fail "$case_name: the hand-back must record outcome=rewake, got: $(epoch_outcome "$dir")"
+  done
+  pass "auto-arm: a branch-outcome hand-back rewakes main after its turn ended the need, and nothing else does"
 }
 
 # Main already drained and acknowledged the wake, so the rewake is refused on a
@@ -2387,6 +2488,7 @@ test_recycled_bridge_claim_stays_open_on_session_id_match
 test_identityless_ledger_never_defers
 test_superseded_owner_never_reinvokes_the_arm
 test_superseded_owner_goes_silent_and_never_double_translates
+test_open_claim_from_an_earlier_session_is_superseded
 test_need_vanished_mid_cycle_closes_quietly
 test_afk_mid_cycle_suppresses_rewake
 test_active_in_marked_secondmate_home
@@ -2399,6 +2501,7 @@ test_host_handback_beside_a_quiet_record_carries_no_away_note
 test_plain_arm_banner_keeps_its_wake_line_cap
 test_host_handback_carries_every_host_line
 test_host_stand_down_is_silent
+test_host_branch_outcome_rewakes_after_the_need_vanished
 test_host_benign_rewake_refusal_opens_no_failure_episode
 test_host_lost_handback_notifies_once_per_episode
 test_host_lost_announced_handback_notifies_once_per_episode

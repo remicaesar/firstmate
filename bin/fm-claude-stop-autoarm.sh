@@ -33,9 +33,10 @@
 #   - Single-flight: Claude does not dedupe async hooks, so exactly one
 #     GENERATION owner arms per event epoch: the epoch ledger's monotonic
 #     sequence is the claim generation, every firing defers (exit 0) to a live
-#     open claim, and a stuck, dead, identity-mismatched, or finished claim is
-#     superseded by taking the next generation instead of being unlocked or
-#     revoked. No mutex is ever held across arming or output - the owner lock
+#     open claim, and a stuck, dead, identity-mismatched, or finished claim -
+#     or one an earlier Claude session took, as the Stop payload's session_id
+#     tells - is superseded by taking the next generation instead of being
+#     unlocked or revoked. No mutex is ever held across arming or output - the owner lock
 #     survives only as the micro-mutex serializing individual ledger writes -
 #     and a superseded owner goes completely silent: ownership is re-verified
 #     before every arm invocation, episode-state mutation, ledger write, and
@@ -80,9 +81,13 @@
 #     its wake lines keep the arm's eight-line cap. A "supervision-host stood
 #     down:" close exits 0 silently, and a host that died without a close is
 #     retried instead of being judged by the healthy-watcher predicate
-#     (docs/supervision-host.md). On a home that opted out nothing below
+#     (docs/supervision-host.md). A "supervision-host: branch-outcome:"
+#     hand-back still needs main after the supervision need vanished, because
+#     the handled turn that recorded its captain outcomes is often the one
+#     that cleaned up the last task. On a home that opted out nothing below
 #     changes.
-#   - Translation: while supervision is still needed and AFK remains inactive,
+#   - Translation: while supervision is still needed (or a branch-outcome
+#     hand-back needs main, above) and AFK remains inactive,
 #     an actionable arm close (signal:/stale:/check:/heartbeat) prints one
 #     rewake banner to stderr and exits 2, which wakes Claude even while idle
 #     ("Stop hook feedback"). The irrevocable commit point is the EXIT STATUS:
@@ -116,8 +121,8 @@
 #     recorded by state/.claude-autoarm-stopfailure-rewake at its committed
 #     write: a firing inside the window holds its open claim, waits out the
 #     remainder, and only then commits and delivers - unless AFK appeared or
-#     the supervision need vanished meanwhile, which ends it silently exactly
-#     as those gates do before the arm. Otherwise the continuation is
+#     main's need vanished meanwhile, which ends it silently exactly as those
+#     gates do after the arm. Otherwise the continuation is
 #     delayed, never dropped, because after an error end it is the only thing
 #     that guarantees another hook firing; a newer generation that supersedes
 #     the waiting claim owns continuity instead.
@@ -206,11 +211,10 @@ esac
 # shellcheck source=bin/fm-supervision-engine-lib.sh
 . "$SCRIPT_DIR/fm-supervision-engine-lib.sh"
 
-# fm-watch.sh touches the liveness beacon once per cycle, immediately before
-# its terminal wait, so a healthy watcher's beacon can legitimately age up to
-# FM_POLL seconds between touches (docs/turnend-guard.md "Guard grace and the
-# poll cadence"). fm_poll_derived_grace (bin/fm-wake-lib.sh) is the single
-# owner of that max(300, poll+60) derivation.
+# A healthy watcher's beacon can legitimately age through its longest single
+# step, checkpoint interval, and poll wait (docs/turnend-guard.md "Guard grace
+# and the poll cadence"). fm_poll_derived_grace (bin/fm-wake-lib.sh) is the
+# single owner of that max(300, poll+60) derivation.
 GRACE=${FM_GUARD_GRACE:-$(fm_poll_derived_grace)}
 
 # Consume the Stop payload once. The decisions below are state-based; the
@@ -272,6 +276,14 @@ need_supervision() {
 }
 need_supervision || exit 0
 
+# After the arm: main is needed while supervision is, or when the host handed
+# back captain outcomes (header "Supervision host").
+need_main() {
+  need_supervision && return 0
+  [ "${HOST_MODE:-0}" -eq 1 ] && [ -n "${OUT:-}" ] \
+    && grep -q '^supervision-host: branch-outcome:' "$OUT" 2>/dev/null
+}
+
 # --- stale session-lock recovery ---------------------------------------------
 # Delegate the claim to fm-lock.sh so its live-owner refusal and write semantics
 # remain the single acquisition owner, then re-verify current-session identity
@@ -296,15 +308,27 @@ SESSION_ID=$(fm_session_lock_recorded_session_id "$STATE" 2>/dev/null || true)
 # pre-generation build (or the guard's own terminal-check), which the legacy
 # shim defers to while genuinely deciding and reclaims once when proven
 # abandoned.
-fm_autoarm_claim_open "$STATE" "$GRACE" && exit 0
-fm_autoarm_claim_next "$STATE" "$GRACE"
+# The payload's session_id names the Claude session this firing belongs to,
+# which is the session Claude delivers its exit-2 rewake to, so a claim an
+# earlier session took stops deferring this one (fm_autoarm_claim_open). No
+# payload, no jq, or an id the ledger cannot carry means no session, which
+# keeps the claim's previous behavior.
+HOOK_SESSION=
+if [ -n "$PAYLOAD" ] && command -v jq >/dev/null 2>&1; then
+  HOOK_SESSION=$(printf '%s' "$PAYLOAD" | jq -r '.session_id // empty | strings' 2>/dev/null || true)
+fi
+case "$HOOK_SESSION" in
+  *[!A-Za-z0-9._-]*) HOOK_SESSION= ;;
+esac
+fm_autoarm_claim_open "$STATE" "$GRACE" "$HOOK_SESSION" && exit 0
+fm_autoarm_claim_next "$STATE" "$GRACE" "$HOOK_SESSION"
 CLAIM_RC=$?
 if [ "$CLAIM_RC" -ne 0 ]; then
   [ "$CLAIM_RC" -eq 2 ] && exit 0
   ROLE=$(fm_lock_role "$OWNER_LOCK" 2>/dev/null || true)
   [ -n "$ROLE" ] || exit 0
   fm_autoarm_release_abandoned "$STATE" "$GRACE" || exit 0
-  fm_autoarm_claim_next "$STATE" "$GRACE" || exit 0
+  fm_autoarm_claim_next "$STATE" "$GRACE" "$HOOK_SESSION" || exit 0
 fi
 MY_GEN=$FM_AUTOARM_MY_GEN
 [ -n "$MY_GEN" ] || exit 0
@@ -345,7 +369,7 @@ autoarm_record() {  # <outcome>
 # committed one so the next is paced in turn (header "StopFailure storm
 # bound"). A Stop firing is never paced. The wait is interruptible so the
 # signal traps still run promptly, and a firing that waited goes silent when
-# AFK appeared or the supervision need vanished meanwhile.
+# AFK appeared or main's need vanished meanwhile.
 stopfailure_pace() {
   local m remaining
   [ "$HOOK_EVENT_NAME" = StopFailure ] || return 0
@@ -357,7 +381,7 @@ stopfailure_pace() {
   wait "$!" 2>/dev/null || true
   if [ -e "$STATE/.afk" ]; then
     autoarm_record afk
-  elif ! need_supervision; then
+  elif ! need_main; then
     autoarm_record clean
   else
     return 0
@@ -694,7 +718,7 @@ done
 
 # The need may have vanished mid-cycle (fleet torn down, X opted out): nothing
 # left to supervise, so close quietly instead of waking the model.
-if ! need_supervision; then
+if ! need_main; then
   autoarm_record clean
   [ -z "$OUT" ] || rm -f "$OUT" 2>/dev/null || true
   exit 0
