@@ -1,0 +1,4 @@
+cat: /private/var/folders/3_/cr9j6xr97353sc4rc0tzqrjr0000gn/T/fm-watch-arm-tests.555Ijx/append-handling-after-ack-intact-fresh/state/.watch.lock/pid: No such file or directory
+watcher: invalid successor watcher pid
+not ok - could not confirm first notification delivery
+/bin/bash tests/fm-watch-arm.test.sh  0.94s user 1.16s system 0% cpu 3:43.65 total
